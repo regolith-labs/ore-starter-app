@@ -27,7 +27,7 @@ pub fn use_claim_sol_transaction(
         };
 
         // Get non-checkpointed rewards
-        let rewards_sol = miner.rewards_sol + uncheckpointed_rewards().0;
+        let rewards_sol = miner.sol_returned + uncheckpointed_rewards().0;
 
         // Exit if no rewards
         if rewards_sol == 0 {

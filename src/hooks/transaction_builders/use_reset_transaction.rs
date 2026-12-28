@@ -1,5 +1,4 @@
 use dioxus::prelude::*;
-use ore_api::consts::INTERMISSION_SLOTS;
 use solana_sdk::{
     compute_budget::ComputeBudgetInstruction,
     pubkey,
@@ -9,7 +8,9 @@ use steel::Pubkey;
 
 use crate::{
     gateway::{entropy::EntropyGateway, GatewayError, GatewayResult},
-    hooks::{tip_ix, use_board_wss, use_clock_wss, use_gateway, use_wallet, Wallet},
+    hooks::{
+        tip_ix, use_board_wss, use_clock_wss, use_config_wss, use_gateway, use_wallet, Wallet,
+    },
 };
 
 const FEE_COLLECTOR: Pubkey = pubkey!("DyB4Kv6V613gp2LWQTq1dwDYHGKuUEoDHnCouGUtxFiX");
@@ -20,6 +21,7 @@ pub fn use_reset_transaction() -> Resource<GatewayResult<VersionedTransaction>> 
 
     let board = use_board_wss();
     let clock = use_clock_wss();
+    let config = use_config_wss();
 
     let needs_reset = use_memo(move || {
         let Ok(board) = board() else {
@@ -31,7 +33,10 @@ pub fn use_reset_transaction() -> Resource<GatewayResult<VersionedTransaction>> 
         if board.end_slot == u64::MAX {
             return false;
         }
-        clock.slot > board.end_slot + INTERMISSION_SLOTS
+        let intermission = config()
+            .map(|c| c.protocol.intermission_slots)
+            .unwrap_or(45);
+        clock.slot > board.end_slot + intermission
     });
 
     use_resource(move || async move {
@@ -68,7 +73,11 @@ pub fn use_reset_transaction() -> Resource<GatewayResult<VersionedTransaction>> 
 
         // Push entropy sample and reveal instructions
         ixs.push(entropy_api::sdk::sample(authority, ENTROPY_VAR));
-        ixs.push(entropy_api::sdk::reveal(authority, ENTROPY_VAR, seed_response.seed));
+        ixs.push(entropy_api::sdk::reveal(
+            authority,
+            ENTROPY_VAR,
+            seed_response.seed,
+        ));
 
         // Push reset instruction
         ixs.push(ore_api::sdk::reset(

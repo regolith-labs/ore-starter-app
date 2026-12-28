@@ -32,7 +32,7 @@ pub fn use_claim_ore_transaction(
             return Err(GatewayError::Unknown);
         }
 
-        let rewards_ore = miner.rewards_ore + miner.refined_ore + uncheckpointed_rewards().1;
+        let rewards_ore = miner.ore_unrefined + miner.ore_refined + uncheckpointed_rewards().1;
         if rewards_ore == 0 {
             return Err(GatewayError::Unknown);
         }

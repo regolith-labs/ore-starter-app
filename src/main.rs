@@ -14,8 +14,8 @@ use tracing::Level;
 use crate::hooks::{
     use_automation_wss_provider, use_board_wss_provider, use_clock_wss_provider,
     use_config_wss_provider, use_global_batch_init, use_last_round_wss_provider,
-    use_miner_wss_provider, use_ore_balance_wss_provider, use_round_wss_provider,
-    use_rpc_url, use_rpc_url_provider, use_sol_balance_wss_provider,
+    use_miner_wss_provider, use_mint_supply_wss_provider, use_ore_balance_wss_provider,
+    use_round_wss_provider, use_rpc_url, use_rpc_url_provider, use_sol_balance_wss_provider,
     use_transaction_status_provider, use_transaction_submitter_provider, use_treasury_wss_provider,
     use_user_batch_init, use_wallet_drawer_state_provider, use_wss_provider,
 };
@@ -42,6 +42,7 @@ fn App() -> Element {
     use_wss_provider(rpc_url);
     use_sol_balance_wss_provider();
     use_ore_balance_wss_provider();
+    use_mint_supply_wss_provider();
     use_clock_wss_provider();
     use_treasury_wss_provider();
     use_config_wss_provider();

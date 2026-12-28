@@ -29,3 +29,45 @@ mod web_impl {
 }
 
 pub use web_impl::sleep;
+
+use futures::Stream;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// A stream that yields `()` at a fixed interval (in milliseconds).
+/// Used for periodic keep-alive pings on WebSocket connections.
+pub struct IntervalStream {
+    millis: u64,
+    sleeping: Option<Pin<Box<dyn std::future::Future<Output = ()>>>>,
+}
+
+impl IntervalStream {
+    pub fn new(millis: u64) -> Self {
+        Self {
+            millis,
+            sleeping: None,
+        }
+    }
+}
+
+impl Stream for IntervalStream {
+    type Item = ();
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.sleeping.is_none() {
+            let millis = self.millis;
+            self.sleeping = Some(Box::pin(async move {
+                unsafe { sleep(millis).await };
+            }));
+        }
+
+        let fut = self.sleeping.as_mut().unwrap();
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.sleeping = None;
+                Poll::Ready(Some(()))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}

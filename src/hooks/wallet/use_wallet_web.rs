@@ -27,12 +27,17 @@ pub fn use_wallet_provider() {
             match pubkey_result {
                 Ok(pubkey) => {
                     spawn(async move {
-                        wallet_signal.set(Wallet::Connected(pubkey));
+                        let new_wallet = Wallet::Connected(pubkey);
+                        if *wallet_signal.peek() != new_wallet {
+                            wallet_signal.set(new_wallet);
+                        }
                     });
                 }
                 Err(_) => {
                     spawn(async move {
-                        wallet_signal.set(Wallet::Disconnected);
+                        if *wallet_signal.peek() != Wallet::Disconnected {
+                            wallet_signal.set(Wallet::Disconnected);
+                        }
                     });
                 }
             }

@@ -1,14 +1,11 @@
 #!/bin/bash
 
-# Install dx 0.7.3 if not already installed
-REQUIRED_DX_VERSION="0.7.3"
-INSTALLED_DX_VERSION=$(dx --version 2>/dev/null | awk '{print $2}')
-if [ "$INSTALLED_DX_VERSION" != "$REQUIRED_DX_VERSION" ]; then
-  echo "dx version $REQUIRED_DX_VERSION required, found '${INSTALLED_DX_VERSION:-not installed}'. Installing..."
-  cargo install dioxus-cli --version 0.7.3 --locked --force
-fi
+# Install dx 0.7.3 if not already installed.
+# Prebuilt via cargo-binstall, with the previous cargo install as fallback.
+bash "$(CDPATH= cd -- "$(dirname "$0")" && pwd)/scripts/install-dx.sh" || exit 1
 
 # Verify dx version is 0.7.3
+REQUIRED_DX_VERSION="0.7.3"
 INSTALLED_DX_VERSION=$(dx --version 2>/dev/null | awk '{print $2}')
 if [ "$INSTALLED_DX_VERSION" != "$REQUIRED_DX_VERSION" ]; then
   echo "Error: dx version $REQUIRED_DX_VERSION is required, but found '${INSTALLED_DX_VERSION:-not installed}'"

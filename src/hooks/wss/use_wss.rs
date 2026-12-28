@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::gateway::{
     AccountNotificationParams, AccountSubscribe, AccountSubscribeGateway, GatewayError,
+    IncomingMessage,
 };
 use crate::hooks::use_rpc_url::rpc_to_wss_url;
 use crate::utils::sleep;
@@ -67,7 +68,8 @@ pub fn use_wss_provider(rpc_url: Signal<String>) {
     // Init from wss (subscription ID map: request_id -> sub_id)
     let mut from_wss = use_context_provider(|| Signal::new(HashMap::<SubRequestId, SubId>::new()));
     // Init notification store (per-subscription latest notification)
-    let mut notif_store = use_context_provider(|| Signal::new(HashMap::<SubId, AccountNotificationParams>::new()));
+    let mut notif_store =
+        use_context_provider(|| Signal::new(HashMap::<SubId, AccountNotificationParams>::new()));
     // Init notification version counter (triggers subscriber effects)
     let mut notif_version = use_context_provider(|| Signal::new(0u64));
     // Init to wss
@@ -77,7 +79,13 @@ pub fn use_wss_provider(rpc_url: Signal<String>) {
             let (cmd_tx, cmd_rx) = mpsc::channel::<WssCommand>(100);
 
             // Spawn the WebSocket worker task that owns the WebSocket connection exclusively
-            spawn(wss_worker(cmd_rx, from_wss.clone(), notif_store.clone(), notif_version.clone(), rpc_url));
+            spawn(wss_worker(
+                cmd_rx,
+                from_wss.clone(),
+                notif_store.clone(),
+                notif_version.clone(),
+                rpc_url,
+            ));
 
             // Handle UI commands and forward them to the WebSocket worker
             while let Some(msg) = rx.next().await {
@@ -125,7 +133,24 @@ pub fn use_wss_provider(rpc_url: Signal<String>) {
     });
 }
 
-/// WebSocket worker function that owns the WebSocket connection exclusively
+/// A subscribe that still needs an acknowledgement, including across reconnects.
+struct SubRequest {
+    pubkey: Pubkey,
+    request_id: SubRequestId,
+    resp_tx: Option<Sender<SubId>>,
+}
+
+enum PendingRpc {
+    Subscribe(SubRequest),
+    Unsubscribe,
+}
+
+/// WebSocket worker function that owns the WebSocket connection exclusively.
+///
+/// The socket has one reader. Subscribe and unsubscribe only send a request and
+/// register a waiter; the read arm classifies every frame. An account
+/// notification that arrives before its subscribe acknowledgement is stored
+/// under the server subscription id instead of being discarded.
 async fn wss_worker(
     mut cmd_rx: Receiver<WssCommand>,
     mut from_wss: FromWss,
@@ -133,22 +158,18 @@ async fn wss_worker(
     mut notif_version: NotifVersion,
     rpc_url: Signal<String>,
 ) {
-    // Map SubId -> (Pubkey, SubRequestId)
-    let mut active_subscriptions: HashMap<SubId, (Pubkey, SubRequestId)> = HashMap::new();
-    let mut retry_delay_ms = 1000u64; // Start with 1 second
-    const MAX_RETRY_DELAY_MS: u64 = 60 * 1000; // 60 seconds
+    let mut restore: Vec<SubRequest> = Vec::new();
+    let mut retry_delay_ms = 1000u64;
+    const MAX_RETRY_DELAY_MS: u64 = 60 * 1000;
 
-    // Outer loop for handling reconnections
     'reconnect: loop {
-        // Derive WSS URL from current RPC URL signal
         let wss_url = rpc_to_wss_url(&rpc_url());
 
-        // Attempt to connect
         log::info!("Attempting WebSocket connection to {}...", wss_url);
         let mut wss = match AccountSubscribeGateway::connect(&wss_url).await {
             Ok(wss) => {
                 log::info!("WebSocket connected successfully.");
-                retry_delay_ms = 1000; // Reset delay on successful connection
+                retry_delay_ms = 1000;
                 wss
             }
             Err(e) => {
@@ -159,153 +180,277 @@ async fn wss_worker(
                 );
                 unsafe { sleep(retry_delay_ms).await };
                 retry_delay_ms = (retry_delay_ms * 2).min(MAX_RETRY_DELAY_MS);
-                continue 'reconnect; // Retry connection
+                continue 'reconnect;
             }
         };
 
-        // Re-subscribe to all previously active subscriptions
-        let subscriptions_to_restore = active_subscriptions.values().cloned().collect::<Vec<_>>();
-        active_subscriptions.clear(); // Clear old IDs, will be repopulated with new ones
+        let mut active_subscriptions: HashMap<SubId, (Pubkey, SubRequestId)> = HashMap::new();
+        let mut pending: HashMap<SubRequestId, PendingRpc> = HashMap::new();
 
-        log::info!(
-            "Attempting to restore {} subscriptions...",
-            subscriptions_to_restore.len()
-        );
-        for (pubkey, request_id) in subscriptions_to_restore {
-            match wss.subscribe(pubkey.to_string().as_str(), request_id).await {
-                Ok(new_sub_id) => {
-                    log::info!(
-                        "Successfully re-subscribed pubkey {} (request_id: {}): new sub_id {}",
-                        pubkey,
-                        request_id,
-                        new_sub_id
-                    );
-                    active_subscriptions.insert(new_sub_id, (pubkey, request_id));
-                    // Notify UI about the new subscription ID for the original request
-                    from_wss.write().insert(request_id, new_sub_id);
-                }
-                Err(err) => {
-                    log::error!(
-                        "Failed to re-subscribe pubkey {} (request_id: {}): {:?}",
-                        pubkey,
-                        request_id,
-                        err
-                    );
-                }
+        let queued = std::mem::take(&mut restore);
+        log::info!("Attempting to restore {} subscriptions...", queued.len());
+        let mut queued = queued.into_iter();
+        let mut send_failed = false;
+        while let Some(request) = queued.next() {
+            if let Err(err) = wss
+                .send_subscribe(&request.pubkey.to_string(), request.request_id)
+                .await
+            {
+                log::error!(
+                    "Failed to send re-subscribe for {} (request_id {}): {:?}",
+                    request.pubkey,
+                    request.request_id,
+                    err
+                );
+                restore.push(request);
+                restore.extend(queued);
+                send_failed = true;
+                break;
             }
+            pending.insert(request.request_id, PendingRpc::Subscribe(request));
         }
-        log::info!("Finished attempting subscription restoration.");
+        if send_failed {
+            salvage_subscriptions(
+                &mut restore,
+                &mut pending,
+                &mut active_subscriptions,
+                &mut notif_store,
+            );
+            log::warn!(
+                "WebSocket write failed during restore. Attempting reconnect after {}ms delay...",
+                retry_delay_ms
+            );
+            unsafe { sleep(retry_delay_ms).await };
+            retry_delay_ms = (retry_delay_ms * 2).min(MAX_RETRY_DELAY_MS);
+            continue 'reconnect;
+        }
 
-        // Create a channel for forwarding notifications to the handler task
-        // This needs to be recreated on each connection attempt as the old task might have ended
-        let (notification_tx, mut notification_rx) = mpsc::channel::<AccountNotificationParams>(10);
-
-        // Clone the store and version signals for the notification handler task
-        let mut notif_store_clone = notif_store.clone();
-        let mut notif_version_clone = notif_version.clone();
-
-        // Spawn a task to listen for notifications forwarded from the select loop
-        // This task reads from notification_rx and updates the per-subscription store
-        let _notification_handler_task = spawn(async move {
-            while let Some(notif) = notification_rx.next().await {
-                // Store the notification keyed by subscription ID
-                // This ensures notifications for different subscriptions don't overwrite each other
-                notif_store_clone.write().insert(notif.subscription, notif);
-                // Increment version to trigger all subscriber effects to check their entries
-                notif_version_clone.set(notif_version_clone() + 1);
-            }
-            log::warn!("Notification handler task finished."); // Should ideally not happen unless channel closes
-        });
-
-        // Inner loop to process commands and notifications for the current connection
+        let mut ping_interval = crate::utils::IntervalStream::new(10_000);
         loop {
             futures::select! {
-                // Handle commands from the UI coroutine
+                _ = ping_interval.next().fuse() => {
+                    if let Err(e) = wss.send_ping().await {
+                        log::error!("WebSocket ping failed: {:?}. Triggering reconnect.", e);
+                        break;
+                    }
+                }
+
                 cmd = cmd_rx.next() => {
                     match cmd {
                         Some(WssCommand::Subscribe(request_id, pubkey, resp_tx)) => {
-                            match wss.subscribe(pubkey.to_string().as_str(), request_id).await {
-                                Ok(sub_id) => {
-                                    log::info!(
-                                        "Subscribed pubkey {} (request_id: {}): sub_id {}",
-                                        pubkey,
-                                        request_id,
-                                        sub_id
-                                    );
-                                    // Track the active subscription
-                                    active_subscriptions.insert(sub_id, (pubkey, request_id));
-                                    // Send subscription ID back to the caller (use_wss_subscription)
-                                    if resp_tx.clone().send(sub_id).await.is_err() {
-                                        log::warn!("Failed to send subscription ID response back to caller (channel closed).");
-                                        if let Err(e) = wss.unsubscribe(sub_id).await {
-                                             log::error!("Failed to auto-unsubscribe after caller disappeared: {:?}", e);
-                                        }
-                                        active_subscriptions.remove(&sub_id);
-                                    }
-                                    from_wss.write().insert(request_id, sub_id);
-                                }
-                                Err(err) => {
-                                    log::error!("WSS worker: Failed to subscribe pubkey {} (request_id: {}): {:?}", pubkey, request_id, err);
-                                }
+                            let request = SubRequest {
+                                pubkey,
+                                request_id,
+                                resp_tx: Some(resp_tx),
+                            };
+                            if let Err(err) = wss
+                                .send_subscribe(&pubkey.to_string(), request_id)
+                                .await
+                            {
+                                log::error!(
+                                    "WSS worker: Failed to send subscribe for {} (request_id {}): {:?}",
+                                    pubkey,
+                                    request_id,
+                                    err
+                                );
+                                restore.push(request);
+                                break;
                             }
+                            pending.insert(request_id, PendingRpc::Subscribe(request));
                         }
                         Some(WssCommand::Unsubscribe(sub_id)) => {
-                            if let Some((pubkey, request_id)) = active_subscriptions.remove(&sub_id) {
-                                log::info!(
-                                    "Unsubscribing sub_id {} (pubkey: {}, request_id: {})",
-                                    sub_id, pubkey, request_id
-                                );
-                                if let Err(err) = wss.unsubscribe(sub_id).await {
-                                    log::error!("Failed to unsubscribe sub_id {}: {:?}", sub_id, err);
+                            if let Some((_pubkey, _request_id)) =
+                                active_subscriptions.remove(&sub_id)
+                            {
+                                notif_store.write().remove(&sub_id);
+                                let unsub_id = fresh_request_id(&pending);
+                                if let Err(err) = wss.send_unsubscribe(sub_id, unsub_id).await {
+                                    log::error!("Failed to send unsubscribe for sub_id {}: {:?}", sub_id, err);
+                                    break;
                                 }
+                                pending.insert(unsub_id, PendingRpc::Unsubscribe);
                             } else {
                                 log::warn!("Attempted to unsubscribe unknown sub_id: {}", sub_id);
                             }
                         }
                         Some(WssCommand::Reconnect) => {
                             log::info!("RPC URL changed. Triggering WebSocket reconnect...");
-                            break; // Break inner loop to reconnect with new URL
+                            break;
                         }
                         None => {
-                            // Command channel closed, UI coroutine likely dropped. Exit the worker completely.
                             log::info!("Command channel closed. Exiting WebSocket worker.");
-                            return; // Exit the entire wss_worker function
+                            return;
                         }
                     }
                 }
 
-                // Handle notifications from the WebSocket connection
-                notification_result = wss.next_notification().fuse() => {
-                    match notification_result {
-                        Ok(notification) => {
-                            // Forward the notification to the handler task via the channel
-                            if let Err(e) = notification_tx.clone().send(notification.params).await {
-                                log::error!("Failed to forward notification to handler task: {:?}. Channel likely closed.", e);
+                incoming = wss.recv_incoming().fuse() => {
+                    match incoming {
+                        Ok(IncomingMessage::Notification(envelope)) => {
+                            let params = envelope.params;
+                            if !active_subscriptions.contains_key(&params.subscription) {
+                                log::debug!(
+                                    "Queued account notification for sub_id {} before subscribe ack",
+                                    params.subscription
+                                );
+                            }
+                            notif_store.write().insert(params.subscription, params);
+                            notif_version.set(notif_version() + 1);
+                        }
+                        Ok(IncomingMessage::Response { id, result }) => {
+                            match pending.remove(&id) {
+                                Some(PendingRpc::Subscribe(request)) => {
+                                    if let Err(()) = finish_subscribe(
+                                        &mut wss,
+                                        &mut pending,
+                                        &mut active_subscriptions,
+                                        &mut notif_store,
+                                        &mut from_wss,
+                                        request,
+                                        result,
+                                    ).await {
+                                        break;
+                                    }
+                                }
+                                Some(PendingRpc::Unsubscribe) => {
+                                    match result {
+                                        Err(message) => {
+                                            log::error!("Unsubscribe {} failed: {}", id, message);
+                                        }
+                                        Ok(value) if value.as_bool() == Some(false) => {
+                                            log::error!("Unsubscribe {} was rejected", id);
+                                        }
+                                        Ok(_) => {}
+                                    }
+                                }
+                                None => {
+                                    if id != 0 {
+                                        log::debug!("Ignoring unmatched websocket response {}", id);
+                                    }
+                                }
                             }
                         }
-                        Err(e) => {
-                            // An error here likely means the WebSocket connection is broken.
-                            log::error!("WebSocket notification error: {:?}. Triggering reconnect.", e);
-                            // Break the inner loop to trigger reconnection in the outer loop
-                            break; // Exit inner loop, go to 'reconnect loop start
+                        Ok(IncomingMessage::Malformed(err)) => {
+                            log::warn!("Ignoring malformed account notification: {}", err);
+                        }
+                        Ok(IncomingMessage::Ignored) => {}
+                        Err(err) => {
+                            log::error!("WebSocket notification error: {:?}. Triggering reconnect.", err);
+                            break;
                         }
                     }
                 }
 
-                // Make select! biased towards completion to avoid starvation if one branch is always ready
-                complete => break, // Exit inner loop if select! completes (e.g., both futures resolved/closed)
+                complete => break,
             }
         }
 
-        // If we break out of the inner loop due to an error, prepare for reconnection attempt
+        salvage_subscriptions(
+            &mut restore,
+            &mut pending,
+            &mut active_subscriptions,
+            &mut notif_store,
+        );
         log::warn!(
             "WebSocket connection lost or error occurred. Attempting reconnect after {}ms delay...",
             retry_delay_ms
         );
         unsafe { sleep(retry_delay_ms).await };
         retry_delay_ms = (retry_delay_ms * 2).min(MAX_RETRY_DELAY_MS);
-        // The outer 'reconnect loop will now iterate, attempting to connect again.
     }
+}
+
+fn fresh_request_id(pending: &HashMap<SubRequestId, PendingRpc>) -> SubRequestId {
+    loop {
+        let id = next_sub_request_id();
+        if !pending.contains_key(&id) {
+            return id;
+        }
+    }
+}
+
+/// Keep established and in-flight subscribes so the next connection can send
+/// them again. Drop stale notification payloads keyed by the old subscription id.
+fn salvage_subscriptions(
+    restore: &mut Vec<SubRequest>,
+    pending: &mut HashMap<SubRequestId, PendingRpc>,
+    active: &mut HashMap<SubId, (Pubkey, SubRequestId)>,
+    notif_store: &mut NotifStore,
+) {
+    for (sub_id, (pubkey, request_id)) in active.drain() {
+        notif_store.write().remove(&sub_id);
+        restore.push(SubRequest {
+            pubkey,
+            request_id,
+            resp_tx: None,
+        });
+    }
+    for (_id, item) in pending.drain() {
+        if let PendingRpc::Subscribe(request) = item {
+            restore.push(request);
+        }
+    }
+}
+
+async fn finish_subscribe(
+    wss: &mut AccountSubscribeGateway,
+    pending: &mut HashMap<SubRequestId, PendingRpc>,
+    active: &mut HashMap<SubId, (Pubkey, SubRequestId)>,
+    notif_store: &mut NotifStore,
+    from_wss: &mut FromWss,
+    request: SubRequest,
+    result: Result<serde_json::Value, String>,
+) -> Result<(), ()> {
+    let SubRequest {
+        pubkey,
+        request_id,
+        resp_tx,
+    } = request;
+    let value = match result {
+        Ok(value) => value,
+        Err(message) => {
+            log::error!(
+                "Subscribe pubkey {} (request_id {}) was rejected: {}",
+                pubkey,
+                request_id,
+                message
+            );
+            return Ok(());
+        }
+    };
+    let Some(sub_id) = value.as_u64() else {
+        log::error!(
+            "Subscribe pubkey {} (request_id {}) returned a non-numeric id",
+            pubkey,
+            request_id
+        );
+        return Ok(());
+    };
+
+    active.insert(sub_id, (pubkey, request_id));
+    from_wss.write().insert(request_id, sub_id);
+
+    let Some(mut resp_tx) = resp_tx else {
+        return Ok(());
+    };
+    if resp_tx.send(sub_id).await.is_ok() {
+        return Ok(());
+    }
+
+    log::warn!(
+        "Subscribe caller gone for {} (sub_id {}). Unsubscribing.",
+        pubkey,
+        sub_id
+    );
+    active.remove(&sub_id);
+    notif_store.write().remove(&sub_id);
+    let unsub_id = fresh_request_id(pending);
+    if let Err(err) = wss.send_unsubscribe(sub_id, unsub_id).await {
+        log::error!("Failed to auto-unsubscribe sub_id {}: {:?}", sub_id, err);
+        return Err(());
+    }
+    pending.insert(unsub_id, PendingRpc::Unsubscribe);
+    Ok(())
 }
 
 // Internal message types for the WebSocket worker

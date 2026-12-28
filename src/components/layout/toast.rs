@@ -45,7 +45,7 @@ pub fn ToastDisplay() -> Element {
                 TransactionStatus::Denied => {
                     rsx! {
                         Col { class: "{toast_class} border-l-4 border-red-500",
-                            span { class: "{title_class} my-auto", "Signature denied" }
+                            span { class: "{title_class} my-auto", "Transaction cancelled" }
                         }
                     }
                 }
