@@ -35,13 +35,9 @@ fn use_mint_supply_signal() -> Signal<GatewayResult<u64>> {
     data
 }
 
-fn use_mint_supply_wss() -> Signal<GatewayResult<u64>> {
-    use_context()
-}
-
 /// Circulating supply in base units. Zero until the mint account loads, which
 /// is also the base step of the emissions schedule.
 pub fn use_circulating_supply() -> Memo<u64> {
-    let supply = use_mint_supply_wss();
+    let supply: Signal<GatewayResult<u64>> = use_context();
     use_memo(move || supply().unwrap_or(0))
 }

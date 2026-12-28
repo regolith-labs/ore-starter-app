@@ -225,9 +225,11 @@ async fn wss_worker(
             continue 'reconnect;
         }
 
+        let mut ping = unsafe { sleep(10_000) }.boxed_local().fuse();
         loop {
             futures::select! {
-                _ = unsafe { sleep(10_000) }.fuse() => {
+                _ = ping => {
+                    ping = unsafe { sleep(10_000) }.boxed_local().fuse();
                     if let Err(e) = wss.send_ping().await {
                         log::error!("WebSocket ping failed: {:?}. Triggering reconnect.", e);
                         break;
