@@ -33,10 +33,10 @@ pub fn use_reset_transaction() -> Resource<GatewayResult<VersionedTransaction>> 
         if board.end_slot == u64::MAX {
             return false;
         }
-        let intermission = config()
-            .map(|c| c.protocol.intermission_slots)
-            .unwrap_or(45);
-        clock.slot > board.end_slot + intermission
+        let Ok(config) = config() else {
+            return false;
+        };
+        clock.slot > board.end_slot + config.protocol.intermission_slots
     });
 
     use_resource(move || async move {

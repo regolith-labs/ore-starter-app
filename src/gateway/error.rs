@@ -136,7 +136,6 @@ impl From<crate::gateway::wss::SubscriptionError> for GatewayError {
             crate::gateway::wss::SubscriptionError::ParseError(_) => {
                 GatewayError::FailedDeserialization
             }
-            crate::gateway::wss::SubscriptionError::RpcError(_) => GatewayError::RequestFailed,
             crate::gateway::wss::SubscriptionError::Other(_) => GatewayError::Unknown,
         }
     }

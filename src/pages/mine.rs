@@ -22,10 +22,10 @@ use crate::{
     hooks::{
         on_transaction_done, tip_ix, use_automation_wss, use_board_wss,
         use_cancel_transaction, use_circulating_supply, use_clock_wss, use_config_wss,
-        use_gateway, use_miner_wss, use_ore_price, use_pro_deploy_transaction,
-        use_reset_transaction, use_round_wss, use_sol_balance_wss, use_sol_price,
-        use_topup_transaction, use_transaction_submitter, use_treasury_wss, use_wallet, GetPubkey,
-        SolBalance, Wallet,
+        use_gateway, use_miner_wss, use_motherlode_winnings, use_ore_price,
+        use_pro_deploy_transaction, use_reset_transaction, use_round_wss, use_sol_balance_wss,
+        use_sol_price, use_topup_transaction, use_transaction_submitter, use_treasury_wss,
+        use_wallet, GetPubkey, SolBalance, Wallet,
     },
     route::Route,
     utils::{checkpoint_rewards, format_whole_number, settled_or_scheduled_reward},
@@ -276,21 +276,6 @@ pub fn Mine() -> Element {
             }
         }
     }
-}
-
-fn use_motherlode_winnings(
-    treasury: Signal<GatewayResult<Treasury>>,
-    round: Signal<GatewayResult<Round>>,
-) -> Memo<u64> {
-    use_memo(move || {
-        let Ok(treasury) = treasury() else {
-            return 0;
-        };
-        let Ok(round) = round() else {
-            return 0;
-        };
-        treasury.motherlode.max(round.motherlode)
-    })
 }
 
 fn use_uncheckpointed_rewards(
@@ -894,7 +879,9 @@ fn TimeRemaining(
             return None;
         }
         let slots_remaining = board.end_slot.saturating_sub(clock.slot);
-        let secs_remaining = (slots_remaining as f64 * 0.2) as u64;
+        // Rounds are 240 slots at ~250ms, so one minute is 0.25s per slot.
+        // 0.4s/slot was the old 400ms slot time and runs about 1.6x long.
+        let secs_remaining = (slots_remaining as f64 * 0.25) as u64;
         let minutes = secs_remaining / 60;
         let seconds = secs_remaining % 60;
         Some((minutes, seconds))
@@ -1230,10 +1217,10 @@ fn ResetButton(
         if board.end_slot == u64::MAX {
             return false;
         }
-        let intermission = config()
-            .map(|c| c.protocol.intermission_slots)
-            .unwrap_or(45);
-        clock.slot >= board.end_slot + intermission + 25
+        let Ok(config) = config() else {
+            return false;
+        };
+        clock.slot >= board.end_slot + config.protocol.intermission_slots + 25
     });
 
     rsx! {

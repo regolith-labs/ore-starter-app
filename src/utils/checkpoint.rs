@@ -15,10 +15,6 @@ pub fn checkpoint_rewards(
     top_miner_reward: u64,
     motherlode: u64,
 ) -> (u64, u64) {
-    if winning_square >= 25 {
-        return (0, 0);
-    }
-
     let is_split_reward = round.is_split_reward(winning_square);
     let top_miner_sample = round.top_miner_sample(rng, winning_square);
     let deployed = miner.sol[winning_square];

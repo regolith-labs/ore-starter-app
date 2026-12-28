@@ -11,7 +11,8 @@ use crate::{
     gateway::{ore::OreGateway, GatewayResult},
     hooks::{
         on_transaction_done, use_circulating_supply, use_claim_ore_transaction,
-        use_claim_sol_transaction, use_gateway, use_miner_wss, use_round_wss, use_treasury_wss,
+        use_claim_sol_transaction, use_gateway, use_miner_wss, use_motherlode_winnings,
+        use_round_wss, use_treasury_wss,
     },
     utils::{checkpoint_rewards, settled_or_scheduled_reward},
 };
@@ -30,6 +31,7 @@ pub fn Rewards() -> Element {
 
     // Optimistic rewards for the current round (same logic as home page)
     let circulating = use_circulating_supply();
+    let motherlode_winnings = use_motherlode_winnings(treasury, round);
     let optimistic_rewards = use_memo(move || {
         if !is_current_round() {
             return (0u64, 0u64);
@@ -43,10 +45,7 @@ pub fn Rewards() -> Element {
         let winning_square = round.winning_square(r);
         let top_miner_reward = settled_or_scheduled_reward(round.top_miner_reward(), circulating());
         let motherlode = if round.did_hit_motherlode(r) {
-            treasury()
-                .ok()
-                .map(|t| t.motherlode.max(round.motherlode))
-                .unwrap_or(0)
+            motherlode_winnings()
         } else {
             0
         };

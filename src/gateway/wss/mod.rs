@@ -16,28 +16,6 @@ pub(super) struct JsonRpcRequest<T> {
     pub params: T,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct JsonRpcResponse<T> {
-    pub jsonrpc: String,
-    pub id: u32,
-    pub result: T,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct JsonRpcError {
-    pub code: i64,
-    pub message: String,
-    pub data: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(super) struct JsonRpcResponseWithError<T> {
-    pub jsonrpc: String,
-    pub id: u32,
-    pub result: Option<T>,
-    pub error: Option<JsonRpcError>,
-}
-
 ////////////////////////////////////////////////////////////////////////////
 // Account Subscription Request/Response Types
 ////////////////////////////////////////////////////////////////////////////
@@ -177,8 +155,6 @@ pub trait AccountSubscribe: Sized {
 pub enum SubscriptionError {
     ConnectionError(String),
     ParseError(String),
-    #[allow(dead_code)]
-    RpcError(String),
     Other(String),
 }
 
@@ -187,7 +163,6 @@ impl std::fmt::Display for SubscriptionError {
         match self {
             Self::ConnectionError(msg) => write!(f, "Connection error: {}", msg),
             Self::ParseError(msg) => write!(f, "Parse error: {}", msg),
-            Self::RpcError(msg) => write!(f, "RPC error: {}", msg),
             Self::Other(msg) => write!(f, "Other error: {}", msg),
         }
     }

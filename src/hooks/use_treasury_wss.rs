@@ -2,7 +2,7 @@ use base64::Engine;
 use dioxus::prelude::*;
 
 use base64::prelude::BASE64_STANDARD;
-use ore_api::state::Treasury;
+use ore_api::state::{Round, Treasury};
 use steel::*;
 
 use crate::gateway::{AccountNotificationParams, GatewayError, GatewayResult};
@@ -42,4 +42,19 @@ fn use_treasury_signal() -> Signal<GatewayResult<Treasury>> {
 
 pub fn use_treasury_wss() -> Signal<GatewayResult<Treasury>> {
     use_context()
+}
+
+pub fn use_motherlode_winnings(
+    treasury: Signal<GatewayResult<Treasury>>,
+    round: Signal<GatewayResult<Round>>,
+) -> Memo<u64> {
+    use_memo(move || {
+        let Ok(treasury) = treasury() else {
+            return 0;
+        };
+        let Ok(round) = round() else {
+            return 0;
+        };
+        treasury.motherlode.max(round.motherlode)
+    })
 }

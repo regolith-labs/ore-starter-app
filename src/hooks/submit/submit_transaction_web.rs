@@ -66,10 +66,10 @@ pub fn submit_transaction(
         // Set blockhash. A failed fetch must not fall through to signing.
         let gateway = use_gateway();
 
-        let hash = match blockhash_for_signing(gateway.rpc.get_latest_blockhash().await) {
+        let hash = match gateway.rpc.get_latest_blockhash().await {
             Ok(hash) => hash,
-            Err(status) => {
-                transaction_status.set(Some(status));
+            Err(err) => {
+                transaction_status.set(Some(TransactionStatus::Error(err)));
                 return;
             }
         };
@@ -127,7 +127,9 @@ pub fn submit_transaction(
                         {
                             WalletEvalWait::TimedOut => {
                                 log::error!("timed out waiting for wallet signature");
-                                transaction_status.set(Some(signing_timeout_status()));
+                                transaction_status.set(Some(TransactionStatus::Error(
+                                    GatewayError::Custom("Wallet did not respond".to_string()),
+                                )));
                                 return;
                             }
                             WalletEvalWait::Ready(res) => res,
@@ -207,7 +209,7 @@ pub fn submit_transaction(
                                     }
                                     Err(err) => {
                                         log::info!("error sending tx");
-                                        transaction_status.set(Some(send_error_status(err)))
+                                        transaction_status.set(Some(TransactionStatus::Error(err)))
                                     }
                                 }
                             }
@@ -306,69 +308,11 @@ pub(crate) fn signing_failure_status(message: &str) -> TransactionStatus {
     }
 }
 
-pub(crate) fn signing_timeout_status() -> TransactionStatus {
-    TransactionStatus::Error(GatewayError::Custom("Wallet did not respond".to_string()))
-}
-
-/// A missing blockhash is an error status, so the caller returns before signing.
-pub(crate) fn blockhash_for_signing(
-    result: Result<Hash, GatewayError>,
-) -> Result<Hash, TransactionStatus> {
-    result.map_err(TransactionStatus::Error)
-}
-
-/// Map a send failure to a status. RPC text is kept as `GatewayError::Custom`.
-/// `Unknown` stays `Unknown` so a decode failure still uses the generic toast.
-pub(crate) fn send_error_status(err: GatewayError) -> TransactionStatus {
-    let err = match err {
-        GatewayError::Unknown => GatewayError::Unknown,
-        GatewayError::Custom(text) => GatewayError::Custom(text),
-        other => GatewayError::Custom(format!("{other:?}")),
-    };
-    TransactionStatus::Error(err)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        blockhash_for_signing, classify_signing_reply, send_error_status, signing_failure_status,
-        signing_timeout_status, SigningReply,
-    };
+    use super::{classify_signing_reply, signing_failure_status, SigningReply};
     use crate::gateway::GatewayError;
     use crate::hooks::TransactionStatus;
-    use solana_sdk::hash::Hash;
-
-    #[test]
-    fn blockhash_failure_is_an_error_status() {
-        let status = blockhash_for_signing(Err(GatewayError::NetworkUnavailable));
-        assert_eq!(
-            status,
-            Err(TransactionStatus::Error(GatewayError::NetworkUnavailable))
-        );
-    }
-
-    #[test]
-    fn blockhash_success_returns_the_hash() {
-        let hash = Hash::new_from_array([7; 32]);
-        assert_eq!(blockhash_for_signing(Ok(hash)), Ok(hash));
-    }
-
-    #[test]
-    fn send_error_keeps_rpc_text() {
-        let status = send_error_status(GatewayError::Custom("Blockhash not found".to_string()));
-        assert_eq!(
-            status,
-            TransactionStatus::Error(GatewayError::Custom("Blockhash not found".to_string()))
-        );
-    }
-
-    #[test]
-    fn decode_failure_stays_unknown() {
-        assert_eq!(
-            send_error_status(GatewayError::Unknown),
-            TransactionStatus::Error(GatewayError::Unknown)
-        );
-    }
 
     #[test]
     fn signed_payload_continues_to_submit() {
@@ -432,14 +376,6 @@ mod tests {
         assert_eq!(
             classify_signing_reply(serde_json::Value::Bool(false)),
             SigningReply::Finished(TransactionStatus::Error(GatewayError::Unknown))
-        );
-    }
-
-    #[test]
-    fn signing_timeout_is_a_dismissible_error() {
-        assert_eq!(
-            signing_timeout_status(),
-            TransactionStatus::Error(GatewayError::Custom("Wallet did not respond".to_string()))
         );
     }
 }

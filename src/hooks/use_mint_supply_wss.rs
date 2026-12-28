@@ -7,17 +7,12 @@ use base64::prelude::BASE64_STANDARD;
 use crate::gateway::{AccountNotificationParams, GatewayError, GatewayResult};
 use crate::hooks::use_wss_subscription;
 
-/// Circulating ORE supply, in token base units. This is the mint supply the
-/// emissions schedule reads when a round resets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MintSupply(pub u64);
-
 pub(crate) fn use_mint_supply_wss_provider() {
     let signal = use_mint_supply_signal();
     use_context_provider(|| signal);
 }
 
-fn use_mint_supply_signal() -> Signal<GatewayResult<MintSupply>> {
+fn use_mint_supply_signal() -> Signal<GatewayResult<u64>> {
     let mint_address = ore_api::consts::MINT_ADDRESS;
 
     let data = use_signal(|| Err(GatewayError::AccountNotFound));
@@ -31,7 +26,7 @@ fn use_mint_supply_signal() -> Signal<GatewayResult<MintSupply>> {
 
         let mint =
             spl_token::state::Mint::unpack(data.as_slice()).map_err(|err| anyhow::anyhow!(err))?;
-        Ok(MintSupply(mint.supply))
+        Ok(mint.supply)
     };
 
     let subscriber = use_wss_subscription(data, update_callback);
@@ -40,7 +35,7 @@ fn use_mint_supply_signal() -> Signal<GatewayResult<MintSupply>> {
     data
 }
 
-pub fn use_mint_supply_wss() -> Signal<GatewayResult<MintSupply>> {
+fn use_mint_supply_wss() -> Signal<GatewayResult<u64>> {
     use_context()
 }
 
@@ -48,5 +43,5 @@ pub fn use_mint_supply_wss() -> Signal<GatewayResult<MintSupply>> {
 /// is also the base step of the emissions schedule.
 pub fn use_circulating_supply() -> Memo<u64> {
     let supply = use_mint_supply_wss();
-    use_memo(move || supply().map(|s| s.0).unwrap_or(0))
+    use_memo(move || supply().unwrap_or(0))
 }

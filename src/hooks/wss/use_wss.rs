@@ -225,10 +225,9 @@ async fn wss_worker(
             continue 'reconnect;
         }
 
-        let mut ping_interval = crate::utils::IntervalStream::new(10_000);
         loop {
             futures::select! {
-                _ = ping_interval.next().fuse() => {
+                _ = unsafe { sleep(10_000) }.fuse() => {
                     if let Err(e) = wss.send_ping().await {
                         log::error!("WebSocket ping failed: {:?}. Triggering reconnect.", e);
                         break;
