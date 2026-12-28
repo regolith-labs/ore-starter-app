@@ -1,6 +1,6 @@
 use dioxus::prelude::*;
 use ore_api::{
-    consts::{DENOMINATOR_BPS, ONE_ORE, TOKEN_DECIMALS},
+    consts::{DENOMINATOR_BPS, TOKEN_DECIMALS},
     state::{Miner, Treasury},
 };
 use solana_extra_wasm::program::spl_token::amount_to_ui_amount_string_trimmed;
@@ -10,9 +10,11 @@ use crate::{
     components::*,
     gateway::{ore::OreGateway, GatewayResult},
     hooks::{
-        on_transaction_done, use_claim_ore_transaction, use_claim_sol_transaction, use_gateway,
-        use_miner_wss, use_round_wss, use_treasury_wss,
+        on_transaction_done, use_circulating_supply, use_claim_ore_transaction,
+        use_claim_sol_transaction, use_gateway, use_miner_wss, use_motherlode_winnings,
+        use_round_wss, use_treasury_wss,
     },
+    utils::{checkpoint_rewards, settled_or_scheduled_reward},
 };
 
 pub fn Rewards() -> Element {
@@ -28,6 +30,8 @@ pub fn Rewards() -> Element {
     });
 
     // Optimistic rewards for the current round (same logic as home page)
+    let circulating = use_circulating_supply();
+    let motherlode_winnings = use_motherlode_winnings(treasury, round);
     let optimistic_rewards = use_memo(move || {
         if !is_current_round() {
             return (0u64, 0u64);
@@ -39,30 +43,20 @@ pub fn Rewards() -> Element {
         let Ok(round) = round() else { return (0, 0) };
         let Some(r) = round.rng() else { return (0, 0) };
         let winning_square = round.winning_square(r);
-        if miner.deployed[winning_square] == 0 {
-            return (0, 0);
-        }
-        let mut total_winnings = round.calculate_total_winnings(winning_square);
-        let total_winnings_admin_fee = total_winnings / 100;
-        total_winnings -= total_winnings_admin_fee;
-        let vault_amount = total_winnings / 100;
-        total_winnings -= vault_amount;
-        let top_miner_reward = ONE_ORE;
-        let is_split_reward = round.is_split_reward(r);
-        let top_miner_sample = round.top_miner_sample(r, winning_square);
-        let is_top_miner = top_miner_sample >= miner.cumulative[winning_square]
-            && top_miner_sample < miner.cumulative[winning_square] + miner.deployed[winning_square];
-        let mut sol_rewards = ((total_winnings as u128 * miner.deployed[winning_square] as u128)
-            / round.deployed[winning_square] as u128) as u64;
-        sol_rewards += miner.deployed[winning_square] * 99 / 100;
-        let mut ore_rewards = 0u64;
-        if is_split_reward {
-            ore_rewards += ((top_miner_reward as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        } else if is_top_miner {
-            ore_rewards += top_miner_reward;
-        }
-        (sol_rewards, ore_rewards)
+        let top_miner_reward = settled_or_scheduled_reward(round.top_miner_reward(), circulating());
+        let motherlode = if round.did_hit_motherlode(r) {
+            motherlode_winnings()
+        } else {
+            0
+        };
+        checkpoint_rewards(
+            &round,
+            &miner,
+            winning_square,
+            r,
+            top_miner_reward,
+            motherlode,
+        )
     });
 
     // Past round rewards (async fetch, same logic as home page)
@@ -78,34 +72,17 @@ pub fn Rewards() -> Element {
             return (0, 0);
         };
         let Some(r) = round.rng() else {
-            return (miner.deployed.iter().sum::<u64>(), 0);
+            return (miner.sol.iter().sum::<u64>(), 0);
         };
         let winning_square = round.winning_square(r);
-        if miner.deployed[winning_square] == 0 {
-            return (0, 0);
-        }
-        let total_winnings = round.total_winnings;
-        let top_miner_reward = round.top_miner_reward();
-        let motherlode = round.motherlode;
-        let top_miner_sample = round.top_miner_sample(r, winning_square);
-        let is_split_reward = round.is_split_reward_v2(winning_square);
-        let is_top_miner = top_miner_sample >= miner.cumulative[winning_square]
-            && top_miner_sample < miner.cumulative[winning_square] + miner.deployed[winning_square];
-        let mut sol_rewards = ((total_winnings as u128 * miner.deployed[winning_square] as u128)
-            / round.deployed[winning_square] as u128) as u64;
-        sol_rewards += miner.deployed[winning_square] * 99 / 100;
-        let mut ore_rewards = 0u64;
-        if is_split_reward {
-            ore_rewards += ((top_miner_reward as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        } else if is_top_miner {
-            ore_rewards += top_miner_reward;
-        }
-        if motherlode > 0 {
-            ore_rewards += ((motherlode as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        }
-        (sol_rewards, ore_rewards)
+        checkpoint_rewards(
+            &round,
+            &miner,
+            winning_square,
+            r,
+            round.top_miner_reward(),
+            round.motherlode,
+        )
     });
 
     // Combine: use optimistic for current round, past_round for settled rounds
@@ -121,19 +98,19 @@ pub fn Rewards() -> Element {
 
     let rewards_sol = use_memo(move || {
         let Ok(miner) = miner() else { return 0 };
-        miner.rewards_sol + uncheckpointed_rewards().0
+        miner.sol_returned + uncheckpointed_rewards().0
     });
 
     let rewards_ore = use_memo(move || {
         let Ok(miner) = miner() else { return 0 };
-        miner.rewards_ore + uncheckpointed_rewards().1
+        miner.ore_unrefined + uncheckpointed_rewards().1
     });
 
     let refined_ore = use_memo(move || {
         let Ok(mut miner) = miner() else { return 0 };
         let Ok(treasury) = treasury() else { return 0 };
         miner.update_rewards(&treasury);
-        miner.refined_ore
+        miner.ore_refined
     });
 
     let total_ore = use_memo(move || rewards_ore() + refined_ore());
@@ -271,8 +248,8 @@ fn ClaimOreForm(
         let Ok(t) = treasury() else { return (0, 0) };
         m.update_rewards(&t);
 
-        let refined = m.refined_ore;
-        let unrefined = m.rewards_ore + uncheckpointed_rewards().1;
+        let refined = m.ore_refined;
+        let unrefined = m.ore_unrefined + uncheckpointed_rewards().1;
 
         let bps_clamped = bps_val.min(DENOMINATOR_BPS);
         let claim_refined = (refined * bps_clamped) / DENOMINATOR_BPS;

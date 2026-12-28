@@ -271,6 +271,6 @@ impl Rpc for WebRpc {
         self.client
             .send_versioned_transaction(transaction)
             .await
-            .map_err(From::from)
+            .map_err(|err| GatewayError::Custom(err.to_string()))
     }
 }

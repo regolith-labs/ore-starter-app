@@ -1,13 +1,12 @@
-use std::str::FromStr;
 use std::time::Duration;
 
 use async_std::task::sleep;
 use dioxus::prelude::*;
 use ore_api::{
-    consts::{INTERMISSION_SLOTS, ONE_ORE, SPLIT_ADDRESS, TOKEN_DECIMALS},
+    consts::{ONE_ORE, SPLIT_ADDRESS, TOKEN_DECIMALS},
     state::{Automation, Board, Miner, Round, Treasury},
 };
-use ore_types::response::{DeployHistoryEvent, RoundMiner};
+use ore_types::response::DeployHistoryEvent;
 use solana_extra_wasm::program::spl_token::{
     amount_to_ui_amount, amount_to_ui_amount_string_trimmed,
 };
@@ -22,14 +21,14 @@ use crate::{
     gateway::{entropy::EntropyGateway, ore::OreGateway, GatewayError, GatewayResult},
     hooks::{
         on_transaction_done, tip_ix, use_automation_wss, use_board_wss,
-        use_cancel_transaction, use_clock_wss, use_gateway,
-        use_miner_wss, use_ore_price, use_pro_deploy_transaction,
-        use_reset_transaction, use_round_wss, use_sol_balance_wss, use_sol_price,
-        use_topup_transaction, use_transaction_submitter, use_treasury_wss, use_wallet, GetPubkey,
-        SolBalance, Wallet,
+        use_cancel_transaction, use_circulating_supply, use_clock_wss, use_config_wss,
+        use_gateway, use_miner_wss, use_motherlode_winnings, use_ore_price,
+        use_pro_deploy_transaction, use_reset_transaction, use_round_wss, use_sol_balance_wss,
+        use_sol_price, use_topup_transaction, use_transaction_submitter, use_treasury_wss,
+        use_wallet, GetPubkey, SolBalance, Wallet,
     },
     route::Route,
-    utils::{format_abbreviated_pubkey, format_whole_number},
+    utils::{checkpoint_rewards, format_whole_number, settled_or_scheduled_reward},
 };
 
 /// Drag selection state machine
@@ -162,7 +161,6 @@ pub fn Mine() -> Element {
 
     let r = use_rng(slot_hash);
     let winning_square = use_winning_square(r);
-    let is_split_reward = use_is_split_reward(round, winning_square);
     let did_hit_motherlode = use_did_hit_motherlode(r);
     let motherlode_winnings = use_motherlode_winnings(treasury, round);
     let is_all_revealed = use_memo(move || revealed_squares.read().iter().all(|&x| x));
@@ -170,7 +168,6 @@ pub fn Mine() -> Element {
         miner,
         round,
         winning_square,
-        is_split_reward,
         did_hit_motherlode,
         motherlode_winnings,
         is_all_revealed,
@@ -281,30 +278,15 @@ pub fn Mine() -> Element {
     }
 }
 
-fn use_motherlode_winnings(
-    treasury: Signal<GatewayResult<Treasury>>,
-    round: Signal<GatewayResult<Round>>,
-) -> Memo<u64> {
-    use_memo(move || {
-        let Ok(treasury) = treasury() else {
-            return 0;
-        };
-        let Ok(round) = round() else {
-            return 0;
-        };
-        treasury.motherlode.max(round.motherlode)
-    })
-}
-
 fn use_uncheckpointed_rewards(
     miner: Signal<GatewayResult<Miner>>,
     round: Signal<GatewayResult<Round>>,
     winning_square: Memo<Option<u64>>,
-    is_split_reward: Memo<bool>,
     did_hit_motherlode: Memo<bool>,
     motherlode_winnings: Memo<u64>,
     is_all_revealed: Memo<bool>,
 ) -> Memo<(u64, u64)> {
+    let circulating = use_circulating_supply();
     let is_current_round = use_memo(move || {
         let Ok(miner) = miner() else {
             return false;
@@ -342,49 +324,23 @@ fn use_uncheckpointed_rewards(
             return (0, 0);
         };
 
-        // Calculate rewards.
-        let mut motherlode = 0;
+        // Open round: top-miner amount follows the live schedule, and the
+        // motherlode is the jackpot only when this reveal hit it.
         let winning_square = winning_square as usize;
-        let mut total_winnings = round.calculate_total_winnings(winning_square);
-        let total_winnings_admin_fee = total_winnings / 100;
-        total_winnings -= total_winnings_admin_fee;
-        let vault_amount = total_winnings / 100;
-        total_winnings -= vault_amount;
-        let top_miner_reward = ONE_ORE;
-        if did_hit_motherlode() {
-            motherlode = motherlode_winnings();
-        }
-        let is_split_reward = is_split_reward();
-        let top_miner_sample = round.top_miner_sample(r, winning_square);
-        let is_top_miner = top_miner_sample >= miner.cumulative[winning_square]
-            && top_miner_sample < miner.cumulative[winning_square] + miner.deployed[winning_square];
-
-        // If the miner deployed 0 squares, they don't get any rewards.
-        if miner.deployed[winning_square] == 0 {
-            return (0, 0);
-        }
-
-        // Calculate SOL rewards
-        let mut sol_rewards = ((total_winnings as u128 * miner.deployed[winning_square] as u128)
-            / round.deployed[winning_square] as u128) as u64;
-        sol_rewards += miner.deployed[winning_square] * 99 / 100;
-
-        // Calculate ORE rewards
-        let mut ore_rewards = 0;
-        if is_split_reward {
-            ore_rewards += ((top_miner_reward as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        } else if is_top_miner {
-            ore_rewards += top_miner_reward;
-        }
-
-        // Calculate motherlode rewards
-        if motherlode > 0 {
-            ore_rewards += ((motherlode as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        }
-
-        (sol_rewards, ore_rewards)
+        let top_miner_reward = settled_or_scheduled_reward(round.top_miner_reward(), circulating());
+        let motherlode = if did_hit_motherlode() {
+            motherlode_winnings()
+        } else {
+            0
+        };
+        checkpoint_rewards(
+            &round,
+            &miner,
+            winning_square,
+            r,
+            top_miner_reward,
+            motherlode,
+        )
     });
 
     // Extract deduplicated u64 values from miner/round signals.
@@ -418,45 +374,19 @@ fn use_uncheckpointed_rewards(
 
         // Exit early if refunded.
         let Some(r) = round.rng() else {
-            return (miner.deployed.iter().sum::<u64>(), 0);
+            return (miner.sol.iter().sum::<u64>(), 0);
         };
 
-        // Get round data.
+        // Settled round: use the reward stored on the round, including motherlode.
         let winning_square = round.winning_square(r);
-        let total_winnings = round.total_winnings;
-        let top_miner_reward = round.top_miner_reward();
-        let motherlode = round.motherlode;
-        let top_miner_sample = round.top_miner_sample(r, winning_square);
-        let is_split_reward = round.is_split_reward_v2(winning_square);
-        let is_top_miner = top_miner_sample >= miner.cumulative[winning_square]
-            && top_miner_sample < miner.cumulative[winning_square] + miner.deployed[winning_square];
-
-        // Exit early if deployed 0 squares.
-        if miner.deployed[winning_square] == 0 {
-            return (0, 0);
-        }
-
-        // Calculate SOL rewards
-        let mut sol_rewards = ((total_winnings as u128 * miner.deployed[winning_square] as u128)
-            / round.deployed[winning_square] as u128) as u64;
-        sol_rewards += miner.deployed[winning_square] * 99 / 100;
-
-        // Calculate ORE rewards
-        let mut ore_rewards = 0;
-        if is_split_reward {
-            ore_rewards += ((top_miner_reward as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        } else if is_top_miner {
-            ore_rewards += top_miner_reward;
-        }
-
-        // Calculate motherlode rewards
-        if motherlode > 0 {
-            ore_rewards += ((motherlode as u128 * miner.deployed[winning_square] as u128)
-                / round.deployed[winning_square] as u128) as u64;
-        }
-
-        (sol_rewards, ore_rewards)
+        checkpoint_rewards(
+            &round,
+            &miner,
+            winning_square,
+            r,
+            round.top_miner_reward(),
+            round.motherlode,
+        )
     });
 
     use_memo(move || {
@@ -541,14 +471,14 @@ fn RewardsSummary(
         let Ok(miner) = miner() else {
             return 0u64;
         };
-        miner.rewards_ore + uncheckpointed_rewards().1
+        miner.ore_unrefined + uncheckpointed_rewards().1
     });
 
     let sol_rewards = use_memo(move || {
         let Ok(miner) = miner() else {
             return 0u64;
         };
-        miner.rewards_sol + uncheckpointed_rewards().0
+        miner.sol_returned + uncheckpointed_rewards().0
     });
 
     // Don't show if no rewards
@@ -618,21 +548,23 @@ fn RecentRoundRow(event: DeployHistoryEvent) -> Element {
 
     let is_winner = (event.mask & (1i64 << event.winning_square)) != 0;
 
-    // Resolve top_miner: fetch from round if event has default pubkey
+    // Resolve the winner and the ORE actually minted for that round.
     let top_miner_str_clone = event.top_miner.clone();
     let round_id = event.round_id;
-    let top_miner = use_resource(move || {
+    let circulating = use_circulating_supply();
+    let round_outcome = use_resource(move || {
         let top_miner_str = top_miner_str_clone.clone();
         async move {
-            if let Ok(pubkey) = top_miner_str.parse::<Pubkey>() {
-                if pubkey != Pubkey::default() {
-                    return pubkey;
-                }
-            }
+            let fallback = top_miner_str.parse::<Pubkey>().unwrap_or_default();
             let Ok(round) = use_gateway().rpc.get_round(round_id as u64).await else {
-                return Pubkey::default();
+                return (fallback, 0u64);
             };
-            round.top_miner
+            let winner = if fallback != Pubkey::default() {
+                fallback
+            } else {
+                round.winner
+            };
+            (winner, round.top_miner_reward())
         }
     });
 
@@ -642,20 +574,20 @@ fn RecentRoundRow(event: DeployHistoryEvent) -> Element {
             return None;
         }
 
-        let Some(top_miner_pubkey) = top_miner() else {
+        let Some((top_miner_pubkey, stored_reward)) = round_outcome() else {
             return None;
         };
 
-        let one_ore = 10u64.pow(TOKEN_DECIMALS as u32);
+        let round_reward = settled_or_scheduled_reward(stored_reward, circulating());
         let user_proportion = event.amount as f64 / event.deployed_winning_square as f64;
 
         let is_split = top_miner_pubkey == SPLIT_ADDRESS;
         let base_ore = if is_split {
-            (user_proportion * one_ore as f64) as u64
+            (user_proportion * round_reward as f64) as u64
         } else {
             let user_pubkey = wallet.pubkey().ok();
             if user_pubkey == Some(top_miner_pubkey) {
-                one_ore
+                round_reward
             } else {
                 0u64
             }
@@ -787,21 +719,6 @@ fn use_did_hit_motherlode(r: Memo<Option<u64>>) -> Memo<bool> {
             return false;
         };
         did_hit_motherlode(r)
-    })
-}
-
-fn use_is_split_reward(
-    round: Signal<GatewayResult<Round>>,
-    winning_square: Memo<Option<u64>>,
-) -> Memo<bool> {
-    use_memo(move || {
-        let Ok(round) = round() else {
-            return false;
-        };
-        let Some(winning_square) = winning_square() else {
-            return false;
-        };
-        round.is_split_reward_v2(winning_square as usize)
     })
 }
 
@@ -1288,6 +1205,7 @@ fn ResetButton(
     clock: Signal<GatewayResult<Clock>>,
 ) -> Element {
     let tx = use_reset_transaction();
+    let config = use_config_wss();
 
     let needs_reset = use_memo(move || {
         let Ok(board) = board() else {
@@ -1299,7 +1217,10 @@ fn ResetButton(
         if board.end_slot == u64::MAX {
             return false;
         }
-        clock.slot >= board.end_slot + INTERMISSION_SLOTS + 25 // buffer of 10 seconds
+        let Ok(config) = config() else {
+            return false;
+        };
+        clock.slot >= board.end_slot + config.protocol.intermission_slots + 25
     });
 
     rsx! {
@@ -1588,7 +1509,7 @@ fn BoardSquare(
         if miner.round_id != board.round_id {
             return 0;
         }
-        miner.deployed[id as usize]
+        miner.sol[id as usize]
     });
 
     let square_deployed = use_memo(move || {
@@ -1601,7 +1522,7 @@ fn BoardSquare(
         if board.round_id != round.id {
             return 0;
         }
-        round.deployed[id as usize]
+        round.sol[id as usize]
     });
 
     let is_winner_take_all = use_memo(move || (distribution_mask() & (1u32 << id)) != 0);
@@ -1812,12 +1733,12 @@ fn BoardSquare(
         if r.id != b.round_id {
             return 0.0;
         }
-        let max = r.deployed.iter().copied().max().unwrap_or(0) as f64;
-        let min = r.deployed.iter().copied().min().unwrap_or(0) as f64;
+        let max = r.sol.iter().copied().max().unwrap_or(0) as f64;
+        let min = r.sol.iter().copied().min().unwrap_or(0) as f64;
         if max == min {
             return 0.0;
         }
-        let tile = r.deployed[id as usize] as f64;
+        let tile = r.sol[id as usize] as f64;
         ((tile - min) / (max - min)) * 100.0
     });
 
@@ -2189,7 +2110,7 @@ fn DeployFormV2(
     let min_motherlode_enabled = grid_settings.min_motherlode_enabled;
     let max_motherlode_enabled = grid_settings.max_motherlode_enabled;
     let mut min_motherlode_value = use_signal(|| 0u16);
-    let mut max_motherlode_value = use_signal(|| 0u16);
+    let mut max_motherlode_value: Signal<Option<u16>> = use_signal(|| None);
     let effective_min_motherlode = use_memo(move || {
         if min_motherlode_enabled() {
             min_motherlode_value()
@@ -2199,7 +2120,7 @@ fn DeployFormV2(
     });
     let effective_max_motherlode = use_memo(move || {
         if max_motherlode_enabled() {
-            max_motherlode_value()
+            max_motherlode_value().unwrap_or(u16::MAX)
         } else {
             u16::MAX
         }
@@ -2378,10 +2299,10 @@ fn DeployFormV2(
     let _total_ore_balance = use_memo(move || {
         let Ok(mut miner) = miner() else { return 0u64 };
         let Ok(treasury) = treasury() else {
-            return miner.rewards_ore + uncheckpointed_rewards().1;
+            return miner.ore_unrefined + uncheckpointed_rewards().1;
         };
         miner.update_rewards(&treasury);
-        miner.rewards_ore + miner.refined_ore + uncheckpointed_rewards().1
+        miner.ore_unrefined + miner.ore_refined + uncheckpointed_rewards().1
     });
 
     // Bridge signal: always passes total amount to tx builder regardless of input mode
@@ -2437,7 +2358,7 @@ fn DeployFormV2(
                 // User's deployed SOL (left-aligned pill with tooltip)
                 {
                     let user_deployed = match (miner(), board()) {
-                        (Ok(m), Ok(b)) if m.round_id == b.round_id => m.deployed.iter().sum::<u64>(),
+                        (Ok(m), Ok(b)) if m.round_id == b.round_id => m.sol.iter().sum::<u64>(),
                         _ => 0,
                     };
                     if user_deployed > 0 && !show_settings() {
@@ -2940,11 +2861,12 @@ fn DeployFormV2(
                                     button {
                                         class: "flex items-center justify-center w-9 h-9 rounded-md bg-surface-floating hover:bg-surface-floatingControl text-elements-midEmphasis hover:text-elements-highEmphasis cursor-pointer transition-all duration-150 text-lg font-semibold border-2 border-transparent active:border-white",
                                         onclick: move |_| {
-                                            let val = max_motherlode_value();
-                                            if val >= 10 {
-                                                max_motherlode_value.set(val - 10);
-                                            } else {
-                                                max_motherlode_value.set(0);
+                                            match max_motherlode_value() {
+                                                Some(val) if val >= 10 => {
+                                                    max_motherlode_value.set(Some(val - 10));
+                                                }
+                                                Some(_) => max_motherlode_value.set(Some(0)),
+                                                None => {}
                                             }
                                         },
                                         "−"
@@ -2956,17 +2878,24 @@ fn DeployFormV2(
                                         step: "10",
                                         inputmode: "numeric",
                                         min: "0",
-                                        value: if max_motherlode_value() > 0 { format!("{}", max_motherlode_value()) } else { "".to_string() },
+                                        value: match max_motherlode_value() {
+                                            Some(val) if val > 0 => format!("{val}"),
+                                            _ => "".to_string(),
+                                        },
                                         oninput: move |e: FormEvent| {
-                                            let val = e.value().parse::<u16>().unwrap_or(0);
-                                            max_motherlode_value.set(val);
+                                            let s = e.value();
+                                            if s.is_empty() {
+                                                max_motherlode_value.set(None);
+                                            } else {
+                                                max_motherlode_value.set(Some(s.parse::<u16>().unwrap_or(0)));
+                                            }
                                         },
                                     }
                                     button {
                                         class: "flex items-center justify-center w-9 h-9 rounded-md bg-surface-floating hover:bg-surface-floatingControl text-elements-midEmphasis hover:text-elements-highEmphasis cursor-pointer transition-all duration-150 text-lg font-semibold border-2 border-transparent active:border-white",
                                         onclick: move |_| {
-                                            let val = max_motherlode_value();
-                                            max_motherlode_value.set(val.saturating_add(10));
+                                            let val = max_motherlode_value().unwrap_or(0);
+                                            max_motherlode_value.set(Some(val.saturating_add(10)));
                                         },
                                         "+"
                                     }
@@ -3638,7 +3567,7 @@ fn AutoplayFormV2(
     let miner = use_miner_wss();
     let board = use_board_wss();
     let user_deployed_auto = use_memo(move || match (miner(), board()) {
-        (Ok(m), Ok(b)) if m.round_id == b.round_id => m.deployed.iter().sum::<u64>(),
+        (Ok(m), Ok(b)) if m.round_id == b.round_id => m.sol.iter().sum::<u64>(),
         _ => 0,
     });
 

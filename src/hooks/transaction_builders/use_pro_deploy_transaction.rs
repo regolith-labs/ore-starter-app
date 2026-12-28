@@ -60,9 +60,6 @@ pub fn use_pro_deploy_transaction(
         let Ok(sol_balance) = sol_balance() else {
             return Err(GatewayError::Unknown);
         };
-        if total_lamports > sol_balance.0 {
-            return Err(GatewayError::InsufficientSOL);
-        }
 
         let num_squares = num_squares();
         if num_squares == 0 {
@@ -83,6 +80,9 @@ pub fn use_pro_deploy_transaction(
         }
 
         if num_rounds == 1 {
+            if total_lamports > sol_balance.0 {
+                return Err(GatewayError::InsufficientSOL);
+            }
             // Manual deploy for a single round
             let selected = selected_squares();
             if selected.iter().all(|&x| !x) {
@@ -134,6 +134,10 @@ pub fn use_pro_deploy_transaction(
             let deploy_per_round = lamports_per_square * num_squares;
             let total_fees = num_rounds * AUTOMATION_FEE_V2;
             let total_deposit_amount = (num_rounds * deploy_per_round) + total_fees;
+
+            if total_deposit_amount > sol_balance.0 {
+                return Err(GatewayError::InsufficientSOL);
+            }
 
             let Ok(board) = board() else {
                 return Err(GatewayError::Unknown);

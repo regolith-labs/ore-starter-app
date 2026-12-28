@@ -3217,9 +3217,9 @@ dependencies = [
 
 [[package]]
 name = "ore-api"
-version = "3.8.20"
+version = "3.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "856bb133301c1ae3fca7fe956915a23ba9f4254aa791bbcd4880d9745747a307"
+checksum = "c4415520f65ddbabadddb701cfc66d1d807d8f67b136a2ef2721c7962e94520a"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -4431,7 +4431,7 @@ dependencies = [
 [[package]]
 name = "solana-client-wasm"
 version = "2.1.9"
-source = "git+https://github.com/regolith-labs/solana-playground?branch=master#eabcd5873c1520fc3d5106235b87b74c87411bb9"
+source = "git+https://github.com/regolith-labs/solana-playground?rev=eabcd5873c1520fc3d5106235b87b74c87411bb9#eabcd5873c1520fc3d5106235b87b74c87411bb9"
 dependencies = [
  "async-trait",
  "base64 0.13.1",
@@ -4528,7 +4528,7 @@ dependencies = [
 [[package]]
 name = "solana-extra-wasm"
 version = "2.1.9"
-source = "git+https://github.com/regolith-labs/solana-playground?branch=master#eabcd5873c1520fc3d5106235b87b74c87411bb9"
+source = "git+https://github.com/regolith-labs/solana-playground?rev=eabcd5873c1520fc3d5106235b87b74c87411bb9#eabcd5873c1520fc3d5106235b87b74c87411bb9"
 dependencies = [
  "Inflector",
  "arrayref",

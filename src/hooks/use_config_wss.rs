@@ -16,7 +16,7 @@ pub(crate) fn use_config_wss_provider() {
 fn use_config_signal() -> Signal<GatewayResult<Config>> {
     let clock_address = ore_api::state::config_pda().0;
 
-    let mut data = use_signal(|| Err(GatewayError::AccountNotFound));
+    let data = use_signal(|| Err(GatewayError::AccountNotFound));
 
     // Update
     let update_callback = move |notif: &AccountNotificationParams| {
@@ -34,12 +34,12 @@ fn use_config_signal() -> Signal<GatewayResult<Config>> {
     };
 
     // Subscribe
-    let subscriber = use_wss_subscription(data.clone(), update_callback.clone());
+    let subscriber = use_wss_subscription(data, update_callback);
     use_effect(move || subscriber.send(clock_address));
 
     data
 }
 
-pub fn _use_config_wss() -> Signal<GatewayResult<Config>> {
+pub fn use_config_wss() -> Signal<GatewayResult<Config>> {
     use_context()
 }

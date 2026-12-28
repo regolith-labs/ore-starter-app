@@ -1,16 +1,20 @@
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
+use futures_util::StreamExt;
 use gloo_net::websocket::futures::WebSocket;
 use gloo_net::websocket::Message as GlooMessage;
 use serde::Serialize;
-use serde_json;
 
 use super::{
-    AccountNotificationEnvelope, AccountSubscribe, AccountSubscribeConfig, JsonRpcRequest,
-    JsonRpcResponse, JsonRpcResponseWithError, SubscriptionError,
+    classify_message, AccountSubscribe, AccountSubscribeConfig, IncomingMessage, JsonRpcRequest,
+    SubscriptionError,
 };
 
-/// WebSocket client for account subscriptions
+/// WebSocket client for account subscriptions.
+///
+/// Writing a request never reads the socket. The worker is the only caller of
+/// `recv_incoming`, so an `accountNotification` that arrives before a subscribe
+/// acknowledgement stays in the stream until that call takes it.
 pub struct AccountSubscribeGateway {
     writer: futures_util::stream::SplitSink<WebSocket, GlooMessage>,
     reader: futures_util::stream::SplitStream<WebSocket>,
@@ -28,44 +32,10 @@ impl AccountSubscribeGateway {
             .await
             .map_err(|e| SubscriptionError::Other(e.to_string()))
     }
-
-    async fn handle_response<R: serde::de::DeserializeOwned>(
-        &mut self,
-        request_id: u32,
-    ) -> Result<R, SubscriptionError> {
-        while let Some(msg) = self.reader.next().await {
-            match msg {
-                Ok(GlooMessage::Text(text)) => {
-                    if let Ok(resp) = serde_json::from_str::<JsonRpcResponse<R>>(&text) {
-                        if resp.id == request_id {
-                            return Ok(resp.result);
-                        }
-                    }
-                    if let Ok(resp_err) = serde_json::from_str::<JsonRpcResponseWithError<R>>(&text)
-                    {
-                        if resp_err.id == request_id {
-                            let err_msg = resp_err
-                                .error
-                                .map(|e| e.message)
-                                .unwrap_or_else(|| "Unknown RPC error".to_string());
-                            return Err(SubscriptionError::RpcError(err_msg));
-                        }
-                    }
-                }
-                Ok(_) => continue,
-                Err(e) => return Err(SubscriptionError::ConnectionError(e.to_string())),
-            }
-        }
-        Err(SubscriptionError::Other(
-            "WebSocket stream ended unexpectedly".to_string(),
-        ))
-    }
 }
 
 #[async_trait(?Send)]
 impl AccountSubscribe for AccountSubscribeGateway {
-    type SubscriptionId = u64;
-
     async fn connect(url: &str) -> Result<Self, SubscriptionError> {
         let ws = WebSocket::open(url)
             .map_err(|e| SubscriptionError::ConnectionError(format!("{:?}", e)))?;
@@ -73,11 +43,11 @@ impl AccountSubscribe for AccountSubscribeGateway {
         Ok(Self { writer, reader })
     }
 
-    async fn subscribe(
+    async fn send_subscribe(
         &mut self,
         account: &str,
         request_id: u32,
-    ) -> Result<Self::SubscriptionId, SubscriptionError> {
+    ) -> Result<(), SubscriptionError> {
         let config = AccountSubscribeConfig {
             encoding: "base64".to_string(),
             commitment: "confirmed".to_string(),
@@ -88,64 +58,44 @@ impl AccountSubscribe for AccountSubscribeGateway {
             method: "accountSubscribe".to_string(),
             params: (account.to_string(), config),
         };
-
-        self.send_request(&request).await?;
-        self.handle_response(request_id).await
+        self.send_request(&request).await
     }
 
-    async fn unsubscribe(
+    async fn send_unsubscribe(
         &mut self,
-        subscription: Self::SubscriptionId,
+        subscription: u64,
+        request_id: u32,
     ) -> Result<(), SubscriptionError> {
-        let request_id = fastrand::u32(..);
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id: request_id,
             method: "accountUnsubscribe".to_string(),
             params: (subscription,),
         };
-
-        self.send_request(&request).await?;
-        let result = self.handle_response::<bool>(request_id).await?;
-        if result {
-            Ok(())
-        } else {
-            Err(SubscriptionError::RpcError(
-                "Unsubscribe failed".to_string(),
-            ))
-        }
+        self.send_request(&request).await
     }
 
-    async fn next_notification(
-        &mut self,
-    ) -> Result<AccountNotificationEnvelope, SubscriptionError> {
-        while let Some(msg) = self.reader.next().await {
-            match msg {
-                Ok(GlooMessage::Text(text)) => {
-                    match serde_json::from_str::<AccountNotificationEnvelope>(&text) {
-                        Ok(notification) => {
-                            if notification.method == "accountNotification" {
-                                return Ok(notification);
-                            } else {
-                                log::info!("Ignoring non-account notification: {:?}", notification);
-                                continue;
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to parse notification: {}, text: {}", e, text);
-                            continue;
-                        }
-                    }
-                }
-                Ok(msg) => {
-                    log::info!("{:?}", msg);
-                    continue;
-                }
-                Err(e) => return Err(SubscriptionError::ConnectionError(e.to_string())),
+    async fn send_ping(&mut self) -> Result<(), SubscriptionError> {
+        let request = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: 0,
+            method: "ping".to_string(),
+            params: (),
+        };
+        self.send_request(&request).await
+    }
+
+    async fn recv_incoming(&mut self) -> Result<IncomingMessage, SubscriptionError> {
+        match self.reader.next().await {
+            Some(Ok(GlooMessage::Text(text))) => Ok(classify_message(&text)),
+            Some(Ok(_)) => {
+                log::info!("Ignoring non-text websocket message");
+                Ok(IncomingMessage::Ignored)
             }
+            Some(Err(e)) => Err(SubscriptionError::ConnectionError(e.to_string())),
+            None => Err(SubscriptionError::Other(
+                "WebSocket stream ended".to_string(),
+            )),
         }
-        Err(SubscriptionError::Other(
-            "WebSocket stream ended".to_string(),
-        ))
     }
 }
